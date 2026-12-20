@@ -85,10 +85,16 @@ final class Loopback {
     private var readIndex = 0
     private var writeIndex = 0
     private var available = 0
+    private var pendingAudioSince: TimeInterval?
     private(set) var deliveredFrames: UInt64 = 0
+    var stalled: Bool {
+        guard let pendingAudioSince else { return false }
+        return ProcessInfo.processInfo.systemUptime - pendingAudioSince >= 0.75
+    }
 
     @discardableResult
     func open() throws -> String {
+        close()
         if deviceName == compatibilityInput, #available(macOS 15.0, *),
            let mirror = try? AudioHardwareSystem.shared.device(forUID: compatibilityMirrorUID) {
             // Keep the injected signal off the public output that call echo cancellation can tap.
@@ -120,6 +126,7 @@ final class Loopback {
         let result = AudioQueueNewOutput(&format, { context, queue, buffer in
             guard let context else { return }
             let sink = Unmanaged<Loopback>.fromOpaque(context).takeUnretainedValue()
+            guard sink.queue == queue else { return }
             sink.fill(queue, buffer)
         }, Unmanaged.passUnretained(self).toOpaque(), CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue, 0, &queue)
         guard result == noErr, let queue else { throw BridgeError.audio("创建音频输出", result) }
@@ -161,6 +168,8 @@ final class Loopback {
     }
 
     func push(_ decoded: [Int16]) {
+        guard queue != nil, !decoded.isEmpty else { return }
+        if pendingAudioSince == nil { pendingAudioSince = ProcessInfo.processInfo.systemUptime }
         for sample in decoded {
             if available == samples.count {
                 readIndex = (readIndex + 1) % samples.count
@@ -190,16 +199,21 @@ final class Loopback {
         }
         buffer.pointee.mAudioDataByteSize = UInt32(bufferFrames * 4)
         let status = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
-        if status == noErr { deliveredFrames += UInt64(audioFrames) }
+        if status == noErr && audioFrames > 0 {
+            deliveredFrames += UInt64(audioFrames)
+            pendingAudioSince = available == 0 ? nil : ProcessInfo.processInfo.systemUptime
+        }
         return status
     }
 
     func close() {
-        if let queue { AudioQueueDispose(queue, true) }
+        let previousQueue = queue
         queue = nil
+        if let previousQueue { AudioQueueDispose(previousQueue, true) }
         available = 0
         readIndex = 0
         writeIndex = 0
+        pendingAudioSince = nil
     }
 
     deinit { close() }
@@ -412,10 +426,15 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         self.stopRecording()
     }, log: { [weak self] in self?.log($0) })
     private lazy var controller = T1Controller(openMic: { [weak self] in
-        guard let self, self.ready, self.inputClients.isEmpty, currentInputName() == deviceName else { return false }
+        guard let self, self.ready, self.inputClients.isEmpty, !self.localCapture else { return false }
+        guard currentInputName() == deviceName else {
+            self.log("Codex 听写需要将默认声音输入设为 \(deviceName)")
+            return false
+        }
         self.dictationFramesAtStart = self.sink.deliveredFrames
         self.dictationOpenRetried = false
         if !self.recording { self.startRecording() }
+        if !self.recording { self.dictationFramesAtStart = nil }
         return self.recording
     }, audioReady: { [weak self] in
         guard let self, self.recording, let baseline = self.dictationFramesAtStart,
@@ -435,7 +454,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
        receiverVoiceKey: { [weak self] in
            guard let self else { return false }
            let localDictationEnabled = UserDefaults.standard.bool(forKey: T1ProfileStore.localDictationEnabledKey)
-           let codex = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex"
+           let codex = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == T1ButtonAction.codexAppID
            if self.buttonStartsRecording || (self.canControlDictation && (localDictationEnabled || codex)) {
                guard self.receiverMicrophoneAuthorized(request: true) else { return true }
            }
@@ -449,6 +468,9 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     private let dashboard = T1DashboardModel()
     private lazy var operationLog = T1OperationLog()
     private var nextMeterUpdate: TimeInterval = 0
+    private lazy var screenLock = T1ScreenLock { [weak self] in self?.sessionChanged(paused: $0) }
+    private lazy var hidLink = T1HIDLink { [weak self] in self?.log($0) }
+    private var resumeID: UUID?
     private var central: CBCentralManager?
     private var remote: CBPeripheral?
     private var tx: CBCharacteristic?
@@ -471,6 +493,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     private var packets = 0
     private var dictationFramesAtStart: UInt64?
     private var dictationOpenRetried = false
+    private var loopbackRetried = false
     private var releaseReopen: DispatchWorkItem?
     private var recoveredRelease = false
     private var widestGap: TimeInterval = 0
@@ -514,38 +537,71 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         if !testMode {
             log("控制授权：辅助功能=\(AXIsProcessTrusted()) 输入监控=\(IOHIDCheckAccess(kIOHIDRequestTypeListenEvent).rawValue)")
             selectConnection()
+            screenLock.start()
             controller.setupInput()
             if arguments.contains("--request-controller-access") { controller.requestPermissions() }
         }
 
-        do {
-            let route = try sink.open()
-            log("音频输出：\(deviceName)（\(route)）")
-        } catch {
-            setStatus(error.localizedDescription)
-            let alert = NSAlert()
-            alert.messageText = "RemoteVox 未启动"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-            NSApp.terminate(nil)
-            return
-        }
         if !testMode, deviceName == compatibilityInput, #available(macOS 15.0, *) {
             let activity = DefaultInputActivity { [weak self] clients in self?.inputClientsChanged(clients) }
             stopInputObserver = { activity.stop() }
             activity.start()
         }
-        if transport == .bluetooth { setStatus("正在连接 T1") }
-        central = CBCentralManager(delegate: self, queue: .main)
+        if testMode || !screenLock.paused { startBluetooth() }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self else { return }
+            if !self.testMode {
+                self.screenLock.refresh()
+                if !self.screenLock.paused && self.central == nil { self.startBluetooth() }
+            }
             self.findRemote()
-            if !self.testMode { self.controller.setupInput(); self.controller.checkVoice() }
+            if !self.testMode {
+                self.controller.setupInput()
+                if !self.screenLock.paused { self.controller.checkVoice() }
+            }
             if self.panel?.isVisible == true { self.refreshDashboard() }
         }
     }
 
+    private func startBluetooth() {
+        guard central == nil else { return }
+        if transport == .bluetooth { setStatus("正在连接 T1") }
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    private func sessionChanged(paused: Bool) {
+        controller.bluetoothPaused = paused
+        if paused {
+            log("锁屏：暂停 T1 蓝牙连接")
+            // Stop audio before releasing the characteristic used for its stop command.
+            if recordingTransport == .bluetooth {
+                localDictation.cancel()
+                finish("screen locked")
+            }
+            // Previous recordings can leave a silent Core Audio output running.
+            if !recording { sink.close() }
+            let attached = controller.bluetoothAttached || remote?.state == .connected
+            if let remote {
+                resumeID = remote.identifier
+                remote.delegate = nil
+                central?.cancelPeripheralConnection(remote)
+            }
+            // Discard the whole session so late callbacks cannot reset a new connection.
+            central?.delegate = nil
+            central = nil
+            resetRemote()
+            if controller.allowsBluetooth { hidLink.pause(knownAttached: attached) }
+            if transport == .bluetooth { setStatus("已锁屏，暂停 T1 蓝牙连接") }
+        } else {
+            log("解锁：恢复 T1 蓝牙连接")
+            if controller.allowsBluetooth { hidLink.resume() }
+            startBluetooth()
+            controller.applyMapping()
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === self.central else { return }
         if testMode { log("BLUETOOTH state=\(central.state.rawValue) auth=\(CBManager.authorization.rawValue)") }
         if central.state == .poweredOn {
             findRemote()
@@ -558,7 +614,19 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
 
     private func findRemote() {
-        guard let central, central.state == .poweredOn, remote == nil, transport == .bluetooth else { return }
+        guard testMode || (!screenLock.paused && controller.allowsBluetooth),
+              let central, central.state == .poweredOn, remote == nil else { return }
+        // An automatic-mode setup can temporarily show the USB receiver while
+        // the previously connected Bluetooth HID is still coming back.
+        if let id = resumeID {
+            resumeID = nil
+            if let target = central.retrievePeripherals(withIdentifiers: [id]).first,
+               target.name == "T1-Remote" {
+                connect(target, via: central)
+                return
+            }
+        }
+        guard transport == .bluetooth else { return }
         let identifiers = [uuid[0]] + ["180A", "180F", "AE40", "AE00"].map { CBUUID(string: $0) }
         guard let target = central.retrieveConnectedPeripherals(withServices: identifiers)
             .first(where: { $0.name == "T1-Remote" }) else {
@@ -566,24 +634,31 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
             setStatus("等待 T1 蓝牙连接")
             return
         }
+        connect(target, via: central)
+    }
+
+    private func connect(_ target: CBPeripheral, via central: CBCentralManager) {
         if testMode { log("CONNECTING") }
-        setStatus("正在连接 T1")
+        if transport == .bluetooth { setStatus("正在连接 T1") }
         remote = target
         target.delegate = self
         central.connect(target, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central === self.central, peripheral === remote else { return }
         log(testMode ? "CONNECTED" : "蓝牙语音：已连接，开始查找服务")
         peripheral.discoverServices([uuid[0], batteryService])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard central === self.central, peripheral === remote else { return }
         if !testMode { log("蓝牙语音：连接失败\(bluetoothError(error))") }
         resetRemote()
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard central === self.central, peripheral === remote else { return }
         if !testMode { log("蓝牙语音：已断开\(bluetoothError(error))") }
         resetRemote()
         if transport == .bluetooth { setStatus("T1 已断开，等待重连") }
@@ -714,6 +789,13 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
 
     private func connectionChanged() {
+        if !testMode && screenLock.paused && transport == .bluetooth {
+            if controller.bluetoothAttached && controller.allowsBluetooth {
+                hidLink.pause(knownAttached: true)
+            }
+            setStatus("已锁屏，暂停 T1 蓝牙连接")
+            return
+        }
         let changed = dashboard.transport != transport
         if let source = recordingTransport, source != transport || !ready {
             localDictation.cancel()
@@ -755,6 +837,17 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         if ready && !recording { setStatus(idleStatus) }
     }
 
+    private func openLoopback() -> Bool {
+        do {
+            let route = try sink.open()
+            log("音频输出：\(deviceName)（\(route)）")
+            return true
+        } catch {
+            setStatus(error.localizedDescription)
+            return false
+        }
+    }
+
     private func startRecording(requestPermission: Bool = true) {
         guard ready, !recording, !completedTest, !arguments.contains("--ui-preview") else { return }
         let source = transport
@@ -770,6 +863,12 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
                 return
             }
         }
+        if !localCapture && !openLoopback() {
+            if source == .receiver { receiverMicrophone.close() }
+            return
+        }
+        // Reopen the output for each recording since Core Audio can invalidate an idle queue.
+        loopbackRetried = false
         recording = true
         recordingTransport = source
         recoveredRelease = false
@@ -795,8 +894,11 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         }
         lastPacket = now
         packets += 1
-        sink.push(pcm)
-        if localCapture { localDictation.receive(pcm) }
+        if localCapture {
+            localDictation.receive(pcm)
+        } else {
+            sink.push(pcm)
+        }
         if panel?.isVisible == true, now.timeIntervalSinceReferenceDate >= nextMeterUpdate {
             nextMeterUpdate = now.timeIntervalSinceReferenceDate + 0.10
             let meanSquare = pcm.reduce(0.0) { sum, sample in
@@ -838,6 +940,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
                 localCapture = false
                 automaticMic = true
                 localDictation.cancel("其他应用正在使用麦克风")
+                if !openLoopback() { finish("虚拟麦克风不可用") }
                 return
             }
             guard ready, !recording, currentInputName() == compatibilityInput else { return }
@@ -864,6 +967,18 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         if now.timeIntervalSince(lastPacket ?? started) > 2 {
             finish(lastPacket == nil ? "no first frame" : "frame timeout")
             return
+        }
+        if !localCapture, let lastPacket, now.timeIntervalSince(lastPacket) < 0.3, sink.stalled {
+            guard !loopbackRetried else {
+                finish("虚拟麦克风输出无响应")
+                return
+            }
+            loopbackRetried = true
+            log("T1 已收到音频，正在重建无响应的虚拟麦克风输出")
+            if !openLoopback() {
+                finish("虚拟麦克风恢复失败")
+                return
+            }
         }
         if testMode && elapsed >= 160 {
             finish("test completed")
@@ -982,6 +1097,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
 
     func applicationWillTerminate(_ note: Notification) {
+        if !testMode && !arguments.contains("--ui-preview") { screenLock.stop() }
         stopInputObserver?()
         stopRecording()
         if !testMode { controller.stop() }

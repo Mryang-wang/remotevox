@@ -6,7 +6,7 @@
 
 Use a T1 remote over Bluetooth or a 2.4 GHz receiver as a Mac microphone, air mouse, and shortcut controller. RemoteVox supports on-device dictation in Simplified Chinese, US English, or mixed Chinese and English, as well as voice drafts in Codex and per-app button mappings.
 
-[Download v0.18.3](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.3) · [Remote quick-start poster](docs/images/quick-start-en.svg)
+[Download v0.18.7](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.7) · [Remote quick-start poster](docs/images/quick-start-en.svg)
 
 ![RemoteVox overview with connection status and current audio input](docs/images/overview.png)
 
@@ -16,12 +16,14 @@ The app UI is in Chinese. The instructions below include the labels you will see
 
 You need an **Apple silicon Mac running macOS 27 or later** and a T1 remote that supports Bluetooth or has a compatible 2.4 GHz receiver. Installing the Core Audio driver requires an administrator account.
 
-1. Download `RemoteVox-0.18.3-arm64.pkg` and its matching `.sha256` file from [Release v0.18.3](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.3). The package contains the app and the compatible audio driver.
+1. Download `RemoteVox-0.18.7-arm64.pkg` and its matching `.sha256` file from [Release v0.18.7](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.7). The package contains the app and the compatible audio driver.
 2. Open the package and restart when prompted. The app goes to `/Applications/RemoteVox.app` and the driver to `/Library/Audio/Plug-Ins/HAL/T1SiriInput.driver`.
 3. Open **RemoteVox** from Applications. For Bluetooth, pair **T1-Remote** under **System Settings → Bluetooth** and grant the app Bluetooth access. For 2.4 GHz, plug in the receiver and switch the remote to 2.4 GHz.
 4. Under **Device Overview → Connection (设备概览 → 连接方式)**, choose **Automatic (Bluetooth first)**, **Bluetooth**, or **2.4G**. A manual choice tells the app which connection to use. Battery percentage is available over Bluetooth.
 
-The prerelease installer has yet to be notarized by Apple. If macOS blocks it, check that it came from the Release above and run `shasum -a 256 -c RemoteVox-0.18.3-arm64.pkg.sha256` in your download folder. After the checksum passes, follow the system prompt if it offers **Open Anyway**. [Apple’s instructions for opening apps safely](https://support.apple.com/en-us/102445)
+Starting with 0.18.7, Automatic and Bluetooth modes pause Bluetooth voice and ask macOS to disconnect the paired T1 when you lock your Mac. Waking the display leaves Bluetooth paused. After you unlock, RemoteVox tries to reconnect the T1 you were using. If the remote is asleep, press an arrow key to wake it. The 2.4 GHz receiver stays available.
+
+The prerelease installer has yet to be notarized by Apple. If macOS blocks it, check that it came from the Release above and run `shasum -a 256 -c RemoteVox-0.18.7-arm64.pkg.sha256` in your download folder. After the checksum passes, follow the system prompt if it offers **Open Anyway**. [Apple’s instructions for opening apps safely](https://support.apple.com/en-us/102445)
 
 <details>
 <summary>Moving from an earlier test build</summary>

@@ -6,7 +6,7 @@
 
 通过蓝牙或 2.4G 接收器，把 T1 遥控器用作 Mac 的麦克风、飞鼠和快捷键控制器。支持简体中文、英语和中英混合本机听写，以及 Codex 草稿听写和逐 App 按键映射。
 
-[下载安装包 v0.18.3](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.3) · [遥控器快速上手图](docs/images/quick-start-zh.svg)
+[下载安装包 v0.18.7](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.7) · [遥控器快速上手图](docs/images/quick-start-zh.svg)
 
 ![RemoteVox 的设备概览，显示连接状态和当前输入设备](docs/images/overview.png)
 
@@ -14,12 +14,14 @@
 
 需要 **Apple Silicon Mac、macOS 27 或更新版本**和支持蓝牙或兼容 2.4G 接收器的 T1 遥控器。安装 Core Audio 驱动需要管理员权限。
 
-1. 从 [v0.18.3 Release](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.3) 下载 `RemoteVox-0.18.3-arm64.pkg` 和同名 `.sha256` 文件。安装包包含 App 和兼容音频驱动。
+1. 从 [v0.18.7 Release](https://github.com/Mryang-wang/remotevox/releases/tag/v0.18.7) 下载 `RemoteVox-0.18.7-arm64.pkg` 和同名 `.sha256` 文件。安装包包含 App 和兼容音频驱动。
 2. 打开安装包并按提示重启。App 安装到 `/Applications/RemoteVox.app`，驱动安装到 `/Library/Audio/Plug-Ins/HAL/T1SiriInput.driver`。
 3. 打开「应用程序」里的 **RemoteVox**。使用蓝牙时，在「系统设置 → 蓝牙」配对 **T1-Remote**，并为 RemoteVox 允许蓝牙访问。使用 2.4G 时，插入接收器，把遥控器切到 2.4G。
 4. 在「**设备概览 → 连接方式**」选择「**自动（蓝牙优先）**」「**蓝牙**」或「**2.4G**」。手动选项决定 App 使用的链路。蓝牙模式可显示电量，2.4G 暂无电量读数。
 
-此测试安装包尚未经过 Apple 公证。如果 macOS 拦截，先确认来自上述 Release，并在下载目录运行 `shasum -a 256 -c RemoteVox-0.18.3-arm64.pkg.sha256`。校验通过后，如系统提供「仍要打开」，可按提示确认。 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)
+从 0.18.7 起，在「自动」或「蓝牙」模式下，锁屏会暂停 T1 蓝牙语音并请求 macOS 断开已配对的 T1。仅唤醒屏幕不会恢复连接。解锁后，RemoteVox 会尝试重新连接锁屏前使用的 T1。遥控器休眠时，按一下方向键唤醒它。2.4G 接收器保持可用。
+
+此测试安装包尚未经过 Apple 公证。如果 macOS 拦截，先确认来自上述 Release，并在下载目录运行 `shasum -a 256 -c RemoteVox-0.18.7-arm64.pkg.sha256`。校验通过后，如系统提供「仍要打开」，可按提示确认。 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)
 
 <details>
 <summary>从早期测试版迁移</summary>

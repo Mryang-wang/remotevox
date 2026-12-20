@@ -61,7 +61,8 @@ private final class ShortcutCaptureView: NSView {
         if flags.contains(.option) { label += "⌥" }
         if flags.contains(.shift) { label += "⇧" }
         if flags.contains(.command) { label += "⌘" }
-        if flags.contains(.function) { label += "Fn " }
+        // AppKit also sets .function for a standalone function or navigation key.
+        if flags.contains(.function) && event.specialKey == nil { label += "Fn " }
         let special: [UInt16: String] = [36:"Return",48:"Tab",49:"空格",51:"⌫",76:"Enter",117:"⌦",
                                        123:"←",124:"→",125:"↓",126:"↑",53:"Esc",115:"Home",119:"End",116:"Page Up",121:"Page Down",
                                        122:"F1",120:"F2",99:"F3",118:"F4",96:"F5",97:"F6",98:"F7",100:"F8",101:"F9",

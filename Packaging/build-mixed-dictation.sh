@@ -4,8 +4,8 @@ set -eu
 project=${0:A:h:h}
 contents=$1
 scratch=$2
-keychain=$3
-identity=$4
+shift 2
+sign_args=("$@")
 version=2.0.1
 archive="sherpa-onnx-v$version-osx-arm64-shared-no-tts-lib"
 cache="$project/Build/Dependencies/sherpa-onnx-$version"
@@ -15,13 +15,19 @@ mkdir -p "$cache" "$contents/Frameworks" "$contents/Helpers" "$contents/Resource
 
 fetch() {
     local name=$1 url=$2 digest=$3
-    if [[ -f "$cache/$name" ]] && printf '%s  %s\n' "$digest" "$cache/$name" | shasum -a 256 -c --status; then
+    if [[ -f "$cache/$name" && ! -L "$cache/$name" ]] &&
+        /bin/cp "$cache/$name" "$scratch/$name" &&
+        printf '%s  %s\n' "$digest" "$scratch/$name" | shasum -a 256 -c --status; then
         return
     fi
-    /usr/bin/curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
+    /usr/bin/curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 2 --connect-timeout 15 \
         --max-time 180 --output "$scratch/$name" "$url"
     printf '%s  %s\n' "$digest" "$scratch/$name" | shasum -a 256 -c
-    /bin/mv -f "$scratch/$name" "$cache/$name"
+    local staged=$(mktemp "$cache/.download.XXXXXX")
+    if ! /bin/cp "$scratch/$name" "$staged" || ! /bin/mv -f "$staged" "$cache/$name"; then
+        /bin/rm -f "$staged"
+        return 1
+    fi
 }
 
 fetch "$archive.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$version/$archive.tar.bz2" \
@@ -35,13 +41,13 @@ fetch onnxruntime-LICENSE.txt "$ort_source/LICENSE" \
 fetch onnxruntime-ThirdPartyNotices.txt "$ort_source/ThirdPartyNotices.txt" \
     0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2
 
-/usr/bin/tar -xjf "$cache/$archive.tar.bz2" -C "$scratch"
+/usr/bin/tar -xjf "$scratch/$archive.tar.bz2" -C "$scratch"
 for library in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
     /usr/bin/install -m 755 "$scratch/$archive/lib/$library" "$contents/Frameworks/$library"
-    /usr/bin/codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$contents/Frameworks/$library"
+    /usr/bin/codesign --force "${sign_args[@]}" "$contents/Frameworks/$library"
 done
-/bin/cp "$cache/"*.txt "$contents/Resources/Licenses/"
-xcrun clang -O2 -arch arm64 -mmacosx-version-min=27.0 -I"$cache" \
+/bin/cp "$scratch"/{sherpa-onnx-LICENSE,onnxruntime-LICENSE,onnxruntime-ThirdPartyNotices}.txt "$contents/Resources/Licenses/"
+xcrun clang -O2 -arch arm64 -mmacosx-version-min=27.0 -I"$scratch" \
     "$project/Packaging/mixed-dictation.c" -L"$contents/Frameworks" -lsherpa-onnx-c-api \
     -Wl,-rpath,@loader_path/../Frameworks -o "$contents/Helpers/RemoteVoxMixed"
-/usr/bin/codesign --force --sign "$identity" --keychain "$keychain" --timestamp=none "$contents/Helpers/RemoteVoxMixed"
+/usr/bin/codesign --force "${sign_args[@]}" "$contents/Helpers/RemoteVoxMixed"

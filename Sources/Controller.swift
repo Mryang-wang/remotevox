@@ -4,6 +4,26 @@ import Foundation
 import IOKit.hid
 
 final class T1Controller {
+    private enum CodexReplyAction: CaseIterable {
+        case stop, resume, send
+
+        var labels: Set<String> {
+            switch self {
+            case .stop: ["stop", "停止", "stop generating", "停止生成"]
+            case .resume: ["resume", "继续", "繼續", "恢復"]
+            case .send: ["send", "send message", "发送", "傳送", "传送"]
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .stop: "停止"
+            case .resume: "继续"
+            case .send: "发送"
+            }
+        }
+    }
+
     private struct ButtonPress {
         let pid: pid_t
         let single: T1Binding
@@ -27,6 +47,9 @@ final class T1Controller {
     private var receiverDevices = Set<IOHIDDevice>()
     private var connectionMode = T1ConnectionMode.automatic
     private(set) var receiverActive = false
+    var bluetoothPaused = false
+    var bluetoothAttached: Bool { !bluetoothDevices.isEmpty }
+    var allowsBluetooth: Bool { connectionMode != .receiver }
     var receiverAttached: Bool { !receiverDevices.isEmpty }
     var transport: T1Transport {
         if connectionMode == .receiver || (connectionMode == .automatic && bluetoothDevices.isEmpty && receiverAttached) {
@@ -67,8 +90,6 @@ final class T1Controller {
     private let connectionChanged: () -> Void
     private let receiverVoiceKey: () -> Bool
     private let appID = T1ButtonAction.codexAppID
-    private let replyStopLabels: Set<String> = ["stop", "停止", "stop generating", "停止生成"]
-    private let replyResumeLabels: Set<String> = ["resume", "继续", "繼續", "恢復"]
     private let startLabels: Set<String> = ["dictate", "听写", "聽寫"]
     private let stopLabels: Set<String> = ["stop dictation", "finish dictation", "停止听写", "结束听写", "停止聽寫", "結束聽寫", "停止口述"]
     private let cancelLabels: Set<String> = ["cancel dictation", "取消听写", "取消聽寫", "starting dictation; click to cancel", "正在启动听写；点击可取消", "正在開始聽寫；按一下即可取消"]
@@ -192,7 +213,7 @@ final class T1Controller {
             } else if id == 2, data.count >= 3 {
                 updateConsumer(UInt16(data[1]) | UInt16(data[2]) << 8, voiceUsage: 0xCF)
             }
-        } else if transport == .bluetooth {
+        } else if transport == .bluetooth && !bluetoothPaused {
             onReport(id, data)
         }
     }
@@ -372,12 +393,13 @@ final class T1Controller {
         guard definition.global || foregroundPID() == pid || explicit else { return }
         if action == .customShortcut {
             guard let shortcut = binding.shortcut, shortcut.valid else { return }
-            post(shortcut.keyCode, flags: CGEventFlags(rawValue: shortcut.modifiers))
-            if shortcut.keyCode == 3 && shortcut.modifiers == CGEventFlags.maskCommand.rawValue {
-                cacheCodexSearch(after: pid)
-            }
+            let isCodexFind = front.bundleIdentifier == appID && shortcut.keyCode == 3 &&
+                shortcut.modifiers == CGEventFlags.maskCommand.rawValue
+            post(shortcut.keyCode, flags: CGEventFlags(rawValue: shortcut.modifiers), to: isCodexFind ? pid : nil)
+            if isCodexFind { cacheCodexSearch(after: pid) }
         } else if action == .codexSendOrStop {
-            performCodexOK(pid: pid)
+            // Query Chromium after returning from the event tap.
+            DispatchQueue.main.async { [weak self] in self?.performCodexOK(pid: pid) }
             return
         } else if let media = [T1ButtonAction.mute: 7, .playPause: 16, .nextTrack: 17, .previousTrack: 18][action] {
             postMedia(media)
@@ -398,7 +420,8 @@ final class T1Controller {
             systemNavigation.close()
             openChatGPT(action, from: pid)
         } else if let code = definition.key {
-            post(code, flags: definition.modifiers)
+            let target = !definition.global && front.bundleIdentifier == appID ? pid : nil
+            post(code, flags: definition.modifiers, to: target)
             if action == .findInChat { cacheCodexSearch(after: pid) }
         }
         log("派发 \(button.title) \(gesture.title) → \(definition.title) [\(front.bundleIdentifier ?? "未知 App")]")
@@ -769,7 +792,13 @@ final class T1Controller {
     }
 
     private func setupEventTap() {
-        guard eventTap == nil else { return }
+        if let eventTap, CFMachPortIsValid(eventTap) {
+            if !CGEvent.tapIsEnabled(tap: eventTap) { CGEvent.tapEnable(tap: eventTap, enable: true) }
+            return
+        }
+        if let eventTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapSource, .commonModes) }
+        eventTap = nil
+        eventTapSource = nil
         let types: [CGEventType] = [.keyDown, .keyUp, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
                                    .leftMouseDown, .leftMouseUp, .leftMouseDragged]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
@@ -795,6 +824,7 @@ final class T1Controller {
             trace("按键监听曾暂停，已尝试重新启用")
             return false
         }
+        if bluetoothPaused && transport == .bluetooth { return false }
         let leftClick = type == .leftMouseDown || type == .leftMouseUp || type == .leftMouseDragged
         if leftClick && shutdownWindow == nil && !shutdownClickCaptured { return false }
         guard event.getIntegerValueField(.eventSourceUserData) != T1DeviceEvent.tag,
@@ -947,15 +977,17 @@ final class T1Controller {
     }
 
     private func window(_ pid: pid_t) -> AXUIElement? {
-        guard let element = value(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute),
-              CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
-        return unsafeBitCast(element, to: AXUIElement.self)
+        element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute)
     }
 
-    private func find(_ pid: pid_t, match: (AXUIElement) -> Bool) -> AXUIElement? {
-        guard let root = window(pid) else { return nil }
+    private func element(_ node: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let result = value(node, attribute), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(result, to: AXUIElement.self)
+    }
+
+    private func find(in root: AXUIElement, limit: Int = 2800, match: (AXUIElement) -> Bool) -> AXUIElement? {
         var nodes: [AXUIElement] = [root]
-        var remaining = 2800
+        var remaining = limit
         while let node = nodes.popLast(), remaining > 0 {
             remaining -= 1
             if match(node) { return node }
@@ -979,49 +1011,75 @@ final class T1Controller {
     }
 
     private func performCodexOK(pid: pid_t) {
-        guard foregroundPID() == pid else { return }
-        var buttonLabel = ""
-        let button = find(pid) { node in
+        guard foregroundPID() == pid, let targetWindow = window(pid) else { return }
+        let focused = element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
+        let focusedRole = focused.flatMap { value($0, kAXRoleAttribute) as? String }
+        var action: CodexReplyAction?
+        let button = find(in: targetWindow) { node in
             guard value(node, kAXRoleAttribute) as? String == kAXButtonRole else { return false }
             let names = controlNames(node)
-            let stopping = !replyStopLabels.isDisjoint(with: names)
-            guard stopping || !replyResumeLabels.isDisjoint(with: names),
-                  let parent = value(node, kAXParentAttribute),
-                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
-            let group = unsafeBitCast(parent, to: AXUIElement.self)
-            let siblings = value(group, kAXChildrenAttribute) as? [AXUIElement] ?? []
-            guard siblings.contains(where: { value($0, kAXRoleAttribute) as? String == kAXTextAreaRole }) else {
-                return false
-            }
-            buttonLabel = stopping ? "停止" : "继续"
+            guard let match = CodexReplyAction.allCases.first(where: { self.matches(names, labels: $0.labels) }),
+                  let editor = composerEditor(for: node) else { return false }
+            if match == .send, let focused, focusedRole == kAXTextFieldRole || focusedRole == kAXTextAreaRole,
+               !CFEqual(editor, focused) { return false }
+            action = match
             return true
         }
-        if let button {
-            if value(button, kAXEnabledAttribute) as? Bool != false,
-               let point = buttonPoint(button), click(at: point, pid: pid) {
-                log("T1 OK：已请求\(buttonLabel) Codex 当前回复")
-            } else {
-                log("T1 OK：未能点击 Codex「\(buttonLabel)」")
-            }
-        } else if foregroundPID() == pid {
-            post(36, flags: [])
+        guard foregroundPID() == pid, let currentWindow = window(pid), CFEqual(targetWindow, currentWindow) else { return }
+        guard let button, let action else {
+            post(36, flags: [], to: pid)
             log("T1 OK：Codex 回车")
+            return
+        }
+        guard value(button, kAXEnabledAttribute) as? Bool != false, let point = buttonPoint(button) else {
+            trace("T1 OK：Codex「\(action.title)」当前不可用")
+            return
+        }
+        guard foregroundPID() == pid, let currentWindow = window(pid), CFEqual(targetWindow, currentWindow),
+              matches(controlNames(button), labels: action.labels) else { return }
+        // Chromium can acknowledge AXPress without submitting the draft.
+        if click(at: point, pid: pid) {
+            log("T1 OK：已点击 Codex「\(action.title)」")
+        } else {
+            log("T1 OK：未能点击 Codex「\(action.title)」")
+        }
+    }
+
+    private func composerEditor(for button: AXUIElement) -> AXUIElement? {
+        guard let buttonFrame = frame(of: button) else { return nil }
+        let point = CGPoint(x: buttonFrame.midX, y: buttonFrame.midY)
+        var parent = element(button, kAXParentAttribute)
+        for _ in 0..<5 {
+            guard let group = parent, let role = value(group, kAXRoleAttribute) as? String,
+                  !["AXWebArea", kAXWindowRole, kAXSheetRole].contains(role) else { return nil }
+            // The editor and footer now sit in separate groups inside the composer.
+            if let editor = find(in: group, limit: 80, match: { node in
+                guard self.value(node, kAXRoleAttribute) as? String == kAXTextAreaRole,
+                      let bounds = self.frame(of: node) else { return false }
+                return (bounds.minX - 60 ... bounds.maxX + 60).contains(point.x) &&
+                    (bounds.minY - 10 ... bounds.maxY + 90).contains(point.y)
+            }) { return editor }
+            parent = element(group, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    private func matches(_ names: [String], labels: Set<String>) -> Bool {
+        names.contains { name in
+            if labels.contains(name) { return true }
+            return labels.contains { label in
+                name.hasPrefix(label + " (") || name.hasPrefix(label + "（") ||
+                name == label + " esc" || name == label + " escape"
+            }
         }
     }
 
     private func buttonPoint(_ labels: Set<String>, pid: pid_t) -> CGPoint? {
-        guard foregroundPID() == pid else { return nil }
+        guard foregroundPID() == pid, let root = window(pid) else { return nil }
         var point: CGPoint?
-        _ = find(pid) { node in
-            guard self.isControl(node), self.value(node, kAXEnabledAttribute) as? Bool != false else { return false }
-            let matches = self.controlNames(node).contains { name in
-                if labels.contains(name) { return true }
-                return labels.contains { label in
-                    name.hasPrefix(label + " (") || name.hasPrefix(label + "（") ||
-                    name == label + " esc" || name == label + " escape"
-                }
-            }
-            guard matches else { return false }
+        _ = find(in: root) { node in
+            guard self.isControl(node), self.value(node, kAXEnabledAttribute) as? Bool != false,
+                  self.matches(self.controlNames(node), labels: labels) else { return false }
             point = self.buttonPoint(node)
             return point != nil
         }
@@ -1086,8 +1144,9 @@ final class T1Controller {
     }
 
     private func logVoiceControls(_ pid: pid_t) {
+        guard let root = window(pid) else { return }
         var names = Set<String>()
-        _ = find(pid) { node in
+        _ = find(in: root) { node in
             guard self.isControl(node) else { return false }
             for name in self.controlNames(node) where ["dictat", "听写", "聽寫", "转录", "轉錄"].contains(where: name.contains) {
                 if !name.contains("send") && !name.contains("发送") && !name.contains("傳送") { names.insert(name) }

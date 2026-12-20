@@ -13,6 +13,10 @@ trap cleanup EXIT
 src="$project/Sources"
 out="$project/Build/Tests"
 mkdir -p "$out"
+/bin/cp "$project/Tests/ScreenLockChecks.swift" "$scratch/main.swift"
+xcrun swiftc -O "$scratch/main.swift" "$src/ScreenLock.swift" -o "$scratch/screen-lock-checks"
+"$scratch/screen-lock-checks"
+
 
 /bin/cp "$project/Tests/ControllerChecks.swift" "$scratch/main.swift"
 xcrun swiftc -O "$scratch/main.swift" "$src/ButtonSettings.swift" \
